@@ -155,6 +155,25 @@ bool parseList(const char *s, uint32_t *out)
 }
 const char *const kExit[10] = { "-", "PWRBTN/RTC", "other GPE", "not the EC", "EC event that wakes", "other vector",
                                 "SCI still pending", "loop limit", "no IDT copy", "not ready" };
+void drainEcQueries(bool countIgnored, bool &wake, bool &any)
+{
+	wake = false;
+	any = false;
+	for (int i = 0; i < 8 && (inb(gEcCmd) & 0x20); i++) {          // SCI_EVT: read the queued events
+		if (!ecWait(0x02, 0)) break;
+		outb(gEcCmd, 0x84);                                       // QR_EC
+		if (!ecWait(0x01, 0x01)) break;
+		const uint8_t q = inb(gEcData);
+		if (!q) continue;
+		any = true;
+		gLastQ = q;
+		if (!(gQMap[q >> 5] & (1u << (q & 31)))) { gQMap[q >> 5] |= 1u << (q & 31); if (gOrderN < sizeof(gOrder)) gOrder[gOrderN++] = q; }
+		const bool ign = gIgnore[q >> 5] & (1u << (q & 31));
+		if (gSeqN < sizeof(gSeq)) gSeq[gSeqN++] = ign ? q : 0;
+		if (ign) { if (countIgnored) gQIgnored++; }
+		else wake = true;
+	}
+}
 } // namespace
 
 // Thread context (start / the 60 s timer), once the EC GPE is known.
@@ -231,29 +250,32 @@ void S0ixStandby::ecFilterLoop()
 	const uint32_t grp = (ecGpe / 32) * 4, bit = 1u << (ecGpe % 32);
 	for (;;) {
 		const uint16_t pm1 = pm1StsPort ? inw(pm1StsPort) : 0;
-		if (pm1 & ((1u << 8) | (1u << 10))) { gExit = 1; break; }     // PWRBTN_STS, RTC_STS
 		bool other = false, ec = false;
-		for (uint32_t i = 0; i + 4 <= gpe0Half; i += 4) {
-			uint32_t act = inl((uint16_t)(gpe0StsPort + i)) & inl((uint16_t)(gpe0EnPort + i));
-			if (i == grp) { ec = act & bit; act &= ~bit; }
-			if (act) other = true;
+		if (pm1 & ((1u << 8) | (1u << 10))) {
+			gExit = 1;                                                // PWRBTN_STS, RTC_STS
+		} else {
+			for (uint32_t i = 0; i + 4 <= gpe0Half; i += 4) {
+				uint32_t act = inl((uint16_t)(gpe0StsPort + i)) & inl((uint16_t)(gpe0EnPort + i));
+				if (i == grp) { ec = act & bit; act &= ~bit; }
+				if (act) other = true;
+			}
+			if (other) gExit = 2;
+			else if (!ec) gExit = 3;
 		}
-		if (other) { gExit = 2; break; }
-		if (!ec) { gExit = 3; break; }
+		if (gExit == 1 || other || !ec) {
+			// Even when EC GPE is disabled or another source woke the machine,
+			// drain any latched pending EC queries so ecFilterReplay runs _Qxx
+			// after wake without re-entering MWAIT.
+			const bool ecRawSts = (inl((uint16_t)(gpe0StsPort + grp)) & bit) != 0;
+			if (ecRawSts || (inb(gEcCmd) & 0x20)) {
+				bool wake = false, any = false;
+				drainEcQueries(false, wake, any);
+				if (ecRawSts) outl((uint16_t)(gpe0StsPort + grp), bit);
+			}
+			break;
+		}
 		bool wake = false, any = false;
-		for (int i = 0; i < 8 && (inb(gEcCmd) & 0x20); i++) {          // SCI_EVT: read the queued events
-			if (!ecWait(0x02, 0)) break;
-			outb(gEcCmd, 0x84);                                       // QR_EC
-			if (!ecWait(0x01, 0x01)) break;
-			const uint8_t q = inb(gEcData);
-			if (!q) continue;
-			any = true;
-			gLastQ = q;
-			if (!(gQMap[q >> 5] & (1u << (q & 31)))) { gQMap[q >> 5] |= 1u << (q & 31); if (gOrderN < sizeof(gOrder)) gOrder[gOrderN++] = q; }
-			const bool ign = gIgnore[q >> 5] & (1u << (q & 31));
-			if (gSeqN < sizeof(gSeq)) gSeq[gSeqN++] = ign ? q : 0;
-			if (ign) gQIgnored++; else wake = true;
-		}
+		drainEcQueries(true, wake, any);
 		if (!any) gEmpty++;
 		if (wake) { gExit = 4; break; }
 		outl((uint16_t)(gpe0StsPort + grp), bit);                    // EC GPE status: write 1 to clear
