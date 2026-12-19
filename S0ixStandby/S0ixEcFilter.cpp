@@ -91,7 +91,7 @@ uint32_t gIgnore[8];
 char gIgnoreText[96] = "";
 // per sleep / totals
 uint32_t gSleeps, gLoops, gLoopsTotal, gQIgnored, gEmpty, gExit, gSwallowFail;
-uint8_t gVector, gLastQ, gSeq[24], gSeqN, gOrder[32], gOrderN;
+uint8_t gVector, gSeq[24], gSeqN, gOrder[32], gOrderN;
 uint32_t gQMap[8];
 char gHist[16][120];
 uint32_t gHistN;
@@ -153,26 +153,33 @@ bool parseList(const char *s, uint32_t *out)
 	memcpy(out, m, sizeof(m));
 	return true;
 }
-const char *const kExit[10] = { "-", "PWRBTN/RTC", "other GPE", "not the EC", "EC event that wakes", "other vector",
-                                "SCI still pending", "loop limit", "no IDT copy", "not ready" };
-void drainEcQueries(bool countIgnored, bool &wake, bool &any)
+const char *const kExit[] = { "-", "PWRBTN/RTC", "other GPE", "not the EC", "EC event that wakes", "other vector",
+                                "SCI still pending", "loop limit", "no IDT copy", "not ready", "EC pending" };
+// A failed or incomplete drain must leave the SCI to the normal wake path.
+bool drainEcQueries(bool countIgnored, bool &wake, bool &any)
 {
 	wake = false;
 	any = false;
-	for (int i = 0; i < 8 && (inb(gEcCmd) & 0x20); i++) {          // SCI_EVT: read the queued events
-		if (!ecWait(0x02, 0)) break;
-		outb(gEcCmd, 0x84);                                       // QR_EC
-		if (!ecWait(0x01, 0x01)) break;
+	for (int i = 0; i < 8; i++) {
+		if (!(inb(gEcCmd) & 0x20)) return true;
+		// Do not consume another query without room to replay it.
+		if (gOrderN >= sizeof(gOrder) || !ecWait(0x02, 0)) return false;
+		outb(gEcCmd, 0x84);
+		if (!ecWait(0x01, 0x01)) return false;
 		const uint8_t q = inb(gEcData);
 		if (!q) continue;
 		any = true;
-		gLastQ = q;
-		if (!(gQMap[q >> 5] & (1u << (q & 31)))) { gQMap[q >> 5] |= 1u << (q & 31); if (gOrderN < sizeof(gOrder)) gOrder[gOrderN++] = q; }
-		const bool ign = gIgnore[q >> 5] & (1u << (q & 31));
-		if (gSeqN < sizeof(gSeq)) gSeq[gSeqN++] = ign ? q : 0;
-		if (ign) { if (countIgnored) gQIgnored++; }
-		else wake = true;
+		const uint32_t mask = 1u << (q & 31);
+		if (!(gQMap[q >> 5] & mask)) {
+			gQMap[q >> 5] |= mask;
+			gOrder[gOrderN++] = q;
+		}
+		if (gSeqN < sizeof(gSeq)) gSeq[gSeqN++] = q;
+		if (gIgnore[q >> 5] & mask) {
+			if (countIgnored) gQIgnored++;
+		} else wake = true;
 	}
+	return !(inb(gEcCmd) & 0x20);
 }
 } // namespace
 
@@ -228,7 +235,10 @@ void S0ixStandby::ecFilterSetup()
 	gEcCmd = ecCmdPort;
 	gEcData = ecDataPort;
 	gReady = (base & 0x800) && mwait && (x2 || gLapic) && gIoapic && gEcDev;
-	if (gReady && !gReplay) gReplay = thread_call_allocate(ecFilterReplay, this);
+	if (gReady && !gReplay) {
+		gReplay = thread_call_allocate(ecFilterReplay, this);
+		if (!gReplay) gReady = false;
+	}
 	snprintf(t, sizeof(t), "%s: EC GPE 0x%x, EC ports 0x%x/0x%x (%s), SCI GSI %u, %s, MWAIT %d, I/O APIC %d, EC device %d; ignore %s (s0ixecignore)",
 	         gReady ? "on (-s0ixecfilter)" : "NOT ready", ecGpe, gEcCmd, gEcData, ecPortsFromEcdt ? "ECDT" : "default",
 	         sciGsi, x2 ? "x2APIC" : "xAPIC", mwait, gIoapic != nullptr,
@@ -262,20 +272,13 @@ void S0ixStandby::ecFilterLoop()
 			if (other) gExit = 2;
 			else if (!ec) gExit = 3;
 		}
-		if (gExit == 1 || other || !ec) {
-			// Even when EC GPE is disabled or another source woke the machine,
-			// drain any latched pending EC queries so ecFilterReplay runs _Qxx
-			// after wake without re-entering MWAIT.
-			const bool ecRawSts = (inl((uint16_t)(gpe0StsPort + grp)) & bit) != 0;
-			if (ecRawSts || (inb(gEcCmd) & 0x20)) {
-				bool wake = false, any = false;
-				drainEcQueries(false, wake, any);
-				if (ecRawSts) outl((uint16_t)(gpe0StsPort + grp), bit);
-			}
-			break;
-		}
-		bool wake = false, any = false;
-		drainEcQueries(true, wake, any);
+		// A simultaneous wake may have a queued query even with EC GPE
+		// disabled. Leave raw status for IOPlatformActiveAction and ACPI.
+		const bool ecOnly = gExit != 1 && !other && ec;
+		bool wake, any;
+		const bool complete = drainEcQueries(ecOnly, wake, any);
+		if (!ecOnly) break;
+		if (!complete) { gExit = 10; break; }
 		if (!any) gEmpty++;
 		if (wake) { gExit = 4; break; }
 		outl((uint16_t)(gpe0StsPort + grp), bit);                    // EC GPE status: write 1 to clear
@@ -324,9 +327,12 @@ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 	char h[120];
 	int k = snprintf(h, sizeof(h), "#%u %02lu:%02lu:%02lu UTC %s, %u ignored wakes, queries:", gSleeps,
 	                 (unsigned long)((sec / 3600) % 24), (unsigned long)((sec / 60) % 60), (unsigned long)(sec % 60),
-	                 gExit < 10 ? kExit[gExit] : "?", gLoops);
-	for (uint8_t i = 0; i < gSeqN && k > 0 && k < (int)sizeof(h) - 6; i++)
-		k += gSeq[i] ? snprintf(h + k, sizeof(h) - (size_t)k, " %02X", gSeq[i]) : snprintf(h + k, sizeof(h) - (size_t)k, " [%02X]", gLastQ);
+	                 gExit < sizeof(kExit) / sizeof(kExit[0]) ? kExit[gExit] : "?", gLoops);
+	for (uint8_t i = 0; i < gSeqN && k > 0 && k < (int)sizeof(h) - 6; i++) {
+		const uint8_t code = gSeq[i];
+		const bool ignored = gIgnore[code >> 5] & (1u << (code & 31));
+		k += snprintf(h + k, sizeof(h) - (size_t)k, ignored ? " %02X" : " [%02X]", code);
+	}
 	if (!gSeqN && k > 0 && k < (int)sizeof(h) - 6) snprintf(h + k, sizeof(h) - (size_t)k, " none");
 	snprintf(gHist[gHistN % 16], sizeof(gHist[0]), "%s", h);
 	gHistN++;
