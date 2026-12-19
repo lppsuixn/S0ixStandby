@@ -91,9 +91,11 @@ uint32_t gIgnore[8];
 char gIgnoreText[96] = "";
 // per sleep / totals
 uint32_t gSleeps, gLoops, gLoopsTotal, gQIgnored, gEmpty, gExit, gSwallowFail;
-uint8_t gVector, gSeq[24], gSeqN, gOrder[32], gOrderN;
+constexpr unsigned kQueryLimit = 32;
+uint8_t gVector, gSeq[kQueryLimit], gSeqN, gOrder[kQueryLimit], gOrderN;
+bool gDrainIncomplete;
 uint32_t gQMap[8];
-char gHist[16][120];
+char gHist[16][256];
 uint32_t gHistN;
 
 inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
@@ -112,9 +114,14 @@ bool irrHas(uint8_t v, bool &others)
 }
 bool irrAny() { for (unsigned i = 0; i < 8; i++) if (lapicRd(0x200 + 0x10 * i)) return true; return false; }
 // ACPI EC status (command port): bit 0 OBF, bit 1 IBF, bit 5 SCI_EVT. Up to ~20 ms.
-bool ecWait(uint8_t mask, uint8_t want)
+constexpr unsigned kWaitPolls = 2000;
+bool ecWait(uint8_t mask, uint8_t want, unsigned &budget)
 {
-	for (int i = 0; i < 2000; i++) { if ((inb(gEcCmd) & mask) == want) return true; IODelay(10); }
+	for (unsigned i = 0; i < kWaitPolls && budget; i++) {
+		if ((inb(gEcCmd) & mask) == want) return true;
+		--budget;
+		IODelay(10);
+	}
 	return false;
 }
 bool swallow(uint8_t v)
@@ -160,12 +167,16 @@ bool drainEcQueries(bool countIgnored, bool &wake, bool &any)
 {
 	wake = false;
 	any = false;
-	for (int i = 0; i < 8; i++) {
+	// With interrupts off, keep the original eight transactions' total
+	// delay budget. Reserve both waits before starting another QR_EC.
+	unsigned budget = 8 * 2 * kWaitPolls;
+	for (unsigned i = 0; i < kQueryLimit; i++) {
 		if (!(inb(gEcCmd) & 0x20)) return true;
 		// Do not consume another query without room to replay it.
-		if (gOrderN >= sizeof(gOrder) || !ecWait(0x02, 0)) return false;
+		if (gOrderN >= sizeof(gOrder) || budget < 2 * kWaitPolls) return false;
+		if (!ecWait(0x02, 0, budget)) return false;
 		outb(gEcCmd, 0x84);
-		if (!ecWait(0x01, 0x01)) return false;
+		if (!ecWait(0x01, 0x01, budget)) return false;
 		const uint8_t q = inb(gEcData);
 		if (!q) continue;
 		any = true;
@@ -250,7 +261,7 @@ void S0ixStandby::ecFilterSetup()
 // Active action, interrupts off, before anything else reads the wake status.
 void S0ixStandby::ecFilterLoop()
 {
-	gLoops = 0; gSeqN = 0; gExit = 9;
+	gLoops = 0; gSeqN = 0; gExit = 9; gDrainIncomplete = false;
 	if (!gReady || !ecFilter || ecGpe == 0xFFFFFFFF) return;
 	gIoapic[0] = 0x10 + 2u * sciGsi;                                 // RTE low of the SCI's GSI (FADT SCI_INT)
 	const uint8_t v = (uint8_t)(gIoapic[4] & 0xFF);
@@ -276,9 +287,9 @@ void S0ixStandby::ecFilterLoop()
 		// disabled. Leave raw status for IOPlatformActiveAction and ACPI.
 		const bool ecOnly = gExit != 1 && !other && ec;
 		bool wake, any;
-		const bool complete = drainEcQueries(ecOnly, wake, any);
+		gDrainIncomplete = !drainEcQueries(ecOnly, wake, any);
 		if (!ecOnly) break;
-		if (!complete) { gExit = 10; break; }
+		if (gDrainIncomplete) { gExit = 10; break; }
 		if (!any) gEmpty++;
 		if (wake) { gExit = 4; break; }
 		outl((uint16_t)(gpe0StsPort + grp), bit);                    // EC GPE status: write 1 to clear
@@ -314,7 +325,7 @@ void S0ixStandby::ecFilterWake()
 void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 {
 	S0ixStandby *me = static_cast<S0ixStandby *>(self);
-	uint8_t q[32];
+	uint8_t q[kQueryLimit];
 	const uint8_t n = gOrderN;
 	for (uint8_t i = 0; i < n; i++) q[i] = gOrder[i];
 	gOrderN = 0;
@@ -329,10 +340,11 @@ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 		}
 	}
 	char replay[96];
-	snprintf(replay, sizeof(replay), "#%u: %u methods, %u failed", gSleeps, n, failures);
+	snprintf(replay, sizeof(replay), "#%u: %u methods, %u failed%s", gSleeps, n, failures,
+	         gDrainIncomplete ? ", drain incomplete" : "");
 	me->setProperty("EC replay result", replay);
 	clock_sec_t sec; clock_usec_t us; clock_get_calendar_microtime(&sec, &us);
-	char h[120];
+	char h[sizeof(gHist[0])];
 	int k = snprintf(h, sizeof(h), "#%u %02lu:%02lu:%02lu UTC %s, %u ignored wakes, queries:", gSleeps,
 	                 (unsigned long)((sec / 3600) % 24), (unsigned long)((sec / 60) % 60), (unsigned long)(sec % 60),
 	                 gExit < sizeof(kExit) / sizeof(kExit[0]) ? kExit[gExit] : "?", gLoops);
