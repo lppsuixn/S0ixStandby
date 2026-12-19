@@ -47,9 +47,15 @@ void run()
         assert(false);
     }
 }
+constexpr int kIOReturnSuccess=0;
+#define LOG(...) ((void)0)
+struct Report {
+    string result;
+    void setProperty(const char *key,const char *value){result=value;}
+} report,*me=&report;
 struct Device {
     string methods;
-    void evaluateObject(const char *q){methods+=q;}
+    int evaluateObject(const char *q){methods+=q;return strcmp(q,"_Q11")==0?-1:0;}
 } device, *gEcDev=&device;
 string replay(){
     unsigned long sec=0;
@@ -81,6 +87,7 @@ int main(int argc,char **argv){
         assert(gExit==(id==10?4:id==2?1:id==1?2:3));
         assert(replay().find("queries: [38] 11 [39] [38]")!=string::npos);
         assert(device.methods=="_Q38_Q11_Q39");
+        assert(report.result=="#1: 3 methods, 1 failed");
     }else if(id<=7){
         assert(!clears && gExit==10 && !pending.empty());
         assert(reads==(id==6?8:id==5?1:0));
@@ -89,6 +96,7 @@ int main(int argc,char **argv){
     }else{
         assert(clears==1 && gExit==5 && gEmpty==(id==9));
         assert(gQIgnored==(id==8));
+        if(id==9){replay();assert(report.result=="#1: 0 methods, 0 failed");}
     }
 }
 '''

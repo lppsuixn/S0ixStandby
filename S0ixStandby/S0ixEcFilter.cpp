@@ -319,10 +319,18 @@ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 	for (uint8_t i = 0; i < n; i++) q[i] = gOrder[i];
 	gOrderN = 0;
 	for (auto &m : gQMap) m = 0;
+	uint32_t failures = 0;
 	for (uint8_t i = 0; i < n && gEcDev; i++) {
 		char name[8]; snprintf(name, sizeof(name), "_Q%02X", q[i]);
-		gEcDev->evaluateObject(name);
+		const auto rc = gEcDev->evaluateObject(name);
+		if (rc != kIOReturnSuccess) {
+			failures++;
+			LOG("EC replay %s failed: 0x%x", name, (unsigned)rc);
+		}
 	}
+	char replay[96];
+	snprintf(replay, sizeof(replay), "#%u: %u methods, %u failed", gSleeps, n, failures);
+	me->setProperty("EC replay result", replay);
 	clock_sec_t sec; clock_usec_t us; clock_get_calendar_microtime(&sec, &us);
 	char h[120];
 	int k = snprintf(h, sizeof(h), "#%u %02lu:%02lu:%02lu UTC %s, %u ignored wakes, queries:", gSleeps,
