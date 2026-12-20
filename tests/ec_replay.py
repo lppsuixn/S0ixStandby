@@ -87,15 +87,15 @@ int main(int argc,char **argv){
     case 3: status=0;break;
     case 4: busy=true;break;
     case 5: timeout=true;break;
-    case 6: pending.assign(33,17);break;
-    case 7: gOrderN=32;break;
+    case 6: pending.assign(129,17);break;
+    case 7: gOrderN=128;break;
     case 8: pending={17};break;
     case 9: pending.clear();break;
     case 10: break;
     case 11: ecFilter=false;break;
     case 12: enabled=0;pending.assign(8,17);pending.push_back(0x38);break;
-    case 13: enabled=0;pending.assign(31,17);pending.push_back(0x38);break;
-    case 14: enabled=0;pending.assign(32,17);pending.push_back(0x38);break;
+    case 13: enabled=0;pending.assign(127,17);pending.push_back(0x38);break;
+    case 14: enabled=0;pending.assign(128,17);pending.push_back(0x38);break;
     case 15: pending.assign(32,17);break;
     case 16: pending.assign(8,17);pending.push_back(0x38);break;
     case 18: slow=true;remaining=1999;pending.assign(32,17);break;
@@ -110,11 +110,11 @@ int main(int argc,char **argv){
         assert(!clears && gExit==3 && reads==1 && delays==2000);
         replay();assert(report.result.find("drain incomplete")!=string::npos);
     }else if(id==12 || id==13 || id==16){
-        assert(!clears && pending.empty() && reads==(id==13?32:9));
+        assert(!clears && pending.empty() && reads==(id==13?128:9));
         assert(gExit==(id==16?4:3));
         assert(replay().find("[38]")!=string::npos && device.methods=="_Q11_Q38");
     }else if(id==14){
-        assert(!clears && reads==32 && pending.size()==1 && pending.front()==0x38);
+        assert(!clears && reads==128 && pending.size()==1 && pending.front()==0x38);
         assert(gExit==3);
         replay();assert(report.result.find("drain incomplete")!=string::npos);
     }else if(id==15){
@@ -130,7 +130,7 @@ int main(int argc,char **argv){
         assert(report.result=="#1: 3 methods, 1 failed");
     }else if(id<=7){
         assert(!clears && gExit==10 && !pending.empty());
-        assert(reads==(id==6?32:id==5?1:0));
+        assert(reads==(id==6?128:id==5?1:0));
     }else if(id==11){
         assert(!reads && !clears);
     }else{

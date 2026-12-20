@@ -91,11 +91,15 @@ uint32_t gIgnore[8];
 char gIgnoreText[96] = "";
 // per sleep / totals
 uint32_t gSleeps, gLoops, gLoopsTotal, gQIgnored, gEmpty, gExit, gSwallowFail;
-constexpr unsigned kQueryLimit = 32;
+constexpr unsigned kQueryLimit = 128;
+static_assert(kQueryLimit <= 255, "EC replay counts must fit uint8_t");
+unsigned gQueryReads;
+const char *gDrainStop;
+bool gSciPending;
 uint8_t gVector, gSeq[kQueryLimit], gSeqN, gOrder[kQueryLimit], gOrderN;
 bool gDrainIncomplete;
 uint32_t gQMap[8];
-char gHist[16][256];
+char gHist[16][160 + 5 * kQueryLimit]; // header and up to 128 " [XX]" entries
 uint32_t gHistN;
 
 inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
@@ -167,17 +171,26 @@ bool drainEcQueries(bool countIgnored, bool &wake, bool &any)
 {
 	wake = false;
 	any = false;
+	gDrainStop = "complete";
+	gSciPending = false;
+	auto stop = [](const char *reason) {
+		gDrainStop = reason;
+		gSciPending = (inb(gEcCmd) & 0x20) != 0;
+		return false;
+	};
 	// With interrupts off, keep the original eight transactions' total
 	// delay budget. Reserve both waits before starting another QR_EC.
 	unsigned budget = 8 * 2 * kWaitPolls;
 	for (unsigned i = 0; i < kQueryLimit; i++) {
 		if (!(inb(gEcCmd) & 0x20)) return true;
 		// Do not consume another query without room to replay it.
-		if (gOrderN >= sizeof(gOrder) || budget < 2 * kWaitPolls) return false;
-		if (!ecWait(0x02, 0, budget)) return false;
+		if (gOrderN >= sizeof(gOrder)) return stop("replay-full");
+		if (budget < 2 * kWaitPolls) return stop("budget");
+		if (!ecWait(0x02, 0, budget)) return stop("IBF-timeout");
 		outb(gEcCmd, 0x84);
-		if (!ecWait(0x01, 0x01, budget)) return false;
+		if (!ecWait(0x01, 0x01, budget)) return stop("OBF-timeout");
 		const uint8_t q = inb(gEcData);
+		gQueryReads++;
 		if (!q) continue;
 		any = true;
 		const uint32_t mask = 1u << (q & 31);
@@ -190,7 +203,9 @@ bool drainEcQueries(bool countIgnored, bool &wake, bool &any)
 			if (countIgnored) gQIgnored++;
 		} else wake = true;
 	}
-	return !(inb(gEcCmd) & 0x20);
+	gSciPending = (inb(gEcCmd) & 0x20) != 0;
+	if (gSciPending) gDrainStop = "limit";
+	return !gSciPending;
 }
 } // namespace
 
@@ -262,6 +277,7 @@ void S0ixStandby::ecFilterSetup()
 void S0ixStandby::ecFilterLoop()
 {
 	gLoops = 0; gSeqN = 0; gExit = 9; gDrainIncomplete = false;
+	gQueryReads = 0; gDrainStop = "inactive"; gSciPending = false;
 	if (!gReady || !ecFilter || ecGpe == 0xFFFFFFFF) return;
 	gIoapic[0] = 0x10 + 2u * sciGsi;                                 // RTE low of the SCI's GSI (FADT SCI_INT)
 	const uint8_t v = (uint8_t)(gIoapic[4] & 0xFF);
@@ -345,9 +361,9 @@ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 	me->setProperty("EC replay result", replay);
 	clock_sec_t sec; clock_usec_t us; clock_get_calendar_microtime(&sec, &us);
 	char h[sizeof(gHist[0])];
-	int k = snprintf(h, sizeof(h), "#%u %02lu:%02lu:%02lu UTC %s, %u ignored wakes, queries:", gSleeps,
+	int k = snprintf(h, sizeof(h), "#%u %02lu:%02lu:%02lu UTC %s, %u ignored wakes, reads=%u stop=%s SCI_EVT=%u, queries:", gSleeps,
 	                 (unsigned long)((sec / 3600) % 24), (unsigned long)((sec / 60) % 60), (unsigned long)(sec % 60),
-	                 gExit < sizeof(kExit) / sizeof(kExit[0]) ? kExit[gExit] : "?", gLoops);
+	                 gExit < sizeof(kExit) / sizeof(kExit[0]) ? kExit[gExit] : "?", gLoops, gQueryReads, gDrainStop, (unsigned)gSciPending);
 	for (uint8_t i = 0; i < gSeqN && k > 0 && k < (int)sizeof(h) - 6; i++) {
 		const uint8_t code = gSeq[i];
 		const bool ignored = gIgnore[code >> 5] & (1u << (code & 31));
