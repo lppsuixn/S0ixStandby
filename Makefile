@@ -19,6 +19,9 @@ SDK        ?= MacKernelSDK
 MIN_OS     ?= 10.13
 BUILD      := build
 CONFIG     := $(if $(DEBUG),Debug,Release)
+ifeq ($(G83),1)
+CONFIG     := G83-$(CONFIG)
+endif
 OUT        := $(BUILD)/$(CONFIG)/$(KEXT).kext
 
 # Apple toolchain (Xcode). Override on the command line if needed.
@@ -35,7 +38,7 @@ COMMON     := $(ARCH) -mkernel -nostdinc -fno-builtin -fno-common \
               -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
               -I$(SDK)/Headers -Wall -Wextra -Wno-unused-parameter \
               $(if $(DEBUG),-O0 -g -DDEBUG,-Os)
-CXXFLAGS   := $(COMMON) -std=gnu++17 -fapple-kext -fno-rtti -fno-exceptions
+CXXFLAGS   := $(COMMON) $(if $(filter 1,$(G83)),-DS0IX_G83_REPLAY) -std=gnu++17 -fapple-kext -fno-rtti -fno-exceptions
 CFLAGS     := $(COMMON) -std=gnu11 \
               -DKEXT_BUNDLE_ID=$(BUNDLE_ID) -DKEXT_VERSION='"$(VERSION)"'
 LDFLAGS    := $(ARCH) -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic \

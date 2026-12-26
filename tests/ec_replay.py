@@ -80,6 +80,54 @@ int main(int argc,char **argv){
     gIgnore[0]=1u<<17;
     status=enabled=EC;
     pending={0x38,0x11,0x39,0x38};
+    if(id>=20){
+        enabled=status=OTHER|EC;
+        pending={0x38,0x37,0x37};
+        switch(id){
+        case 20: pending.insert(pending.end(),6,0x37);break;
+        case 21: pending={0x37,0x37};break;
+        case 22: pending={0x38,0x37};break;
+        case 23: pending={0x37,0x38,0x37};break;
+        case 24: pm1=256;break;
+        case 25: enabled=status=EC;break;
+        case 26: pending.resize(129,0x37);break;
+        case 27: pending.push_back(0x39);break;
+        case 28: pending.push_back(0x38);break;
+        case 29: break;
+        case 30: pending={0x38};break;
+        case 31: pending={0x37};break;
+        case 32: pending={0x11,0x38,0x37,0x37};break;
+        case 33: pending={0x38,0x00,0x37,0x37};break;
+        case 34: enabled=0;break;
+        }
+        run();
+        auto history=replay();
+        bool skip=false;
+#ifdef S0IX_G83_REPLAY
+        skip=id==20 || id==29;
+#endif
+        if(id==20)assert(history.find("[38] [37] [37] [37] [37] [37] [37] [37] [37]")!=string::npos);
+        if(id==32){
+            // Ignored for wake selection, still evaluated by the replay worker.
+            assert(gExit==2 && history.find("queries: 11 [38] [37] [37]")!=string::npos);
+            assert(report.result=="#1: 3 methods, 1 failed"); // mock fails _Q11
+        }
+        if(id==33){
+            assert(gExit==2 && !gDrainIncomplete && gQueryReads==4 && gSeqN==3);
+            assert(history.find("queries: [38] [37] [37]")!=string::npos);
+        }
+        if(id==34)assert(gExit==3 && history.find("not the EC")!=string::npos);
+        assert((report.result.find("G83 skipped _Q37")!=string::npos)==skip);
+        assert(device.methods==(skip || id==30?"_Q38":id==21 || id==31?"_Q37":
+            id==23?"_Q37_Q38":id==27?"_Q38_Q37_Q39":id==32?"_Q11_Q38_Q37":"_Q38_Q37"));
+        assert(!gOrderN && !clears);
+        if(skip){
+            assert(report.result=="#1: 1 methods, 0 failed, G83 skipped _Q37");
+            pending={0x37};run();device.methods.clear();replay();
+            assert(device.methods=="_Q37");
+        }
+        return 0;
+    }
     switch(id){
     case 0: enabled=0;break;
     case 1: status=enabled=EC|OTHER;break;
@@ -142,7 +190,8 @@ int main(int argc,char **argv){
 '''
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / 'ec'
-    subprocess.run(['clang++', '-std=c++17', '-x', 'c++', '-', '-o', binary],
+    for flags in ([], ['-DS0IX_G83_REPLAY']):
+        subprocess.run(['clang++', *flags, '-std=c++17', '-x', 'c++', '-', '-o', binary],
                    input=code, text=True, check=True)
-    for case in range(20):
-        subprocess.run([binary, str(case)], check=True)
+        for case in range(35):
+            subprocess.run([binary, str(case)], check=True)

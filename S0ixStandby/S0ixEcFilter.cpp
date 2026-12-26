@@ -342,7 +342,24 @@ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 {
 	S0ixStandby *me = static_cast<S0ixStandby *>(self);
 	uint8_t q[kQueryLimit];
+#ifdef S0IX_G83_REPLAY
+	uint8_t n = gOrderN;
+	const char *note = "";
+	// G83 DSDT: _Q38 handles the lid, _Q37 sends a power press/release.
+	// Only suppress a complete, unmixed burst on a concurrent GPE wake.
+	// Keep the original sequence for diagnostics and never change wake selection.
+	if (gExit == 2 && !gLoops && !gDrainIncomplete && gSeqN == gQueryReads &&
+	    gSeqN >= 3 && gSeq[0] == 0x38 && n == 2 && gOrder[0] == 0x38 && gOrder[1] == 0x37) {
+		unsigned i = 1;
+		while (i < gSeqN && gSeq[i] == 0x37) ++i;
+		if (i == gSeqN) {
+			n = 1;
+			note = ", G83 skipped _Q37";
+		}
+	}
+#else
 	const uint8_t n = gOrderN;
+#endif
 	for (uint8_t i = 0; i < n; i++) q[i] = gOrder[i];
 	gOrderN = 0;
 	for (auto &m : gQMap) m = 0;
@@ -357,6 +374,9 @@ void S0ixStandby::ecFilterReplay(thread_call_param_t self, thread_call_param_t)
 	}
 	char replay[96];
 	snprintf(replay, sizeof(replay), "#%u: %u methods, %u failed%s", gSleeps, n, failures,
+#ifdef S0IX_G83_REPLAY
+	         *note ? note :
+#endif
 	         gDrainIncomplete ? ", drain incomplete" : "");
 	me->setProperty("EC replay result", replay);
 	clock_sec_t sec; clock_usec_t us; clock_get_calendar_microtime(&sec, &us);
